@@ -418,10 +418,86 @@ app.post("/redeem-coupon", requireFirebaseUser, async (req, res) => {
   }
 
   const couponRef = db.collection("coupons").doc(code);
+  const userProgressRef = db.collection("userProgress").doc(userId);
+
+  // Cupón de muestra: { type: "sample", lessons: { A1: "<lessonId>", A2: "<lessonId>" } }.
+  // Un canje por usuario desbloquea la lección de muestra de cada nivel (no el nivel completo).
+  try {
+    const preview = await couponRef.get();
+    if (preview.exists && preview.data().type === "sample") {
+      const sampleRedemptionRef = couponRef
+        .collection("redemptions")
+        .doc(`${userId}_sample`);
+      let freeLessons = {};
+
+      await db.runTransaction(async (tx) => {
+        const [coupon, redemption, progress] = await Promise.all([
+          tx.get(couponRef),
+          tx.get(sampleRedemptionRef),
+          tx.get(userProgressRef),
+        ]);
+        const data = coupon.data();
+        const fail = (status, message) => {
+          throw Object.assign(new Error(message), { status });
+        };
+        if (!coupon.exists || data.active === false) fail(404, "Cupón no válido");
+        if (data.expiresAt && data.expiresAt.toMillis() < Date.now()) {
+          fail(410, "Este cupón venció");
+        }
+        if (redemption.exists) fail(409, "Ya usaste este cupón");
+        if ((data.uses || 0) >= data.maxUses) fail(410, "Este cupón ya se agotó");
+
+        const purchased = progress.data()?.purchasedLevels || {};
+        const lessons = Object.entries(data.lessons || {}).filter(
+          ([lvl]) => !purchased[lvl],
+        );
+        if (!lessons.length) fail(409, "Ya tienes acceso completo a estos niveles");
+
+        freeLessons = Object.fromEntries(lessons.map(([lvl, id]) => [lvl, [id]]));
+
+        tx.update(couponRef, { uses: admin.firestore.FieldValue.increment(1) });
+        tx.set(sampleRedemptionRef, {
+          userId,
+          lessons: freeLessons,
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        tx.set(
+          userProgressRef,
+          {
+            freeLessons: Object.fromEntries(
+              lessons.map(([lvl, id]) => [
+                lvl,
+                admin.firestore.FieldValue.arrayUnion(id),
+              ]),
+            ),
+          },
+          { merge: true },
+        );
+      });
+
+      console.log(`🎁 Cupón muestra ${code}: User ${userId}`, freeLessons);
+
+      // Títulos para decirle al usuario qué lección abrió en cada nivel
+      const freeLessonTitles = {};
+      await Promise.all(
+        Object.entries(freeLessons).map(async ([lvl, [id]]) => {
+          const lesson = await db.collection("lessons").doc(id).get().catch(() => null);
+          freeLessonTitles[lvl] = lesson?.data()?.title || id;
+        }),
+      );
+      return res.json({ success: true, sample: true, freeLessons, freeLessonTitles });
+    }
+  } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error("❌ Error canjeando cupón de muestra:", error);
+    return res.status(500).json({ error: "No se pudo aplicar el cupón" });
+  }
+
   const redemptionRef = couponRef
     .collection("redemptions")
     .doc(`${userId}_${levelId}`);
-  const userProgressRef = db.collection("userProgress").doc(userId);
 
   try {
     await db.runTransaction(async (tx) => {
